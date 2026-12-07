@@ -128,6 +128,37 @@ for host in DM6_HOSTS:
 # Hosts that also get a host + dm6 + rDNA bowtie2 index (PRO-seq): drosophila.hosts with an rdna_fa
 DM6_RDNA_HOSTS = [h for h in DM6_HOSTS if SPECIES[h]["rdna_fa_gz"]]
 
+# ---------------------------------------------------------------------------
+# Combined human + mouse reference (xenograft / species-mixing experiments).
+# Both GENCODE genomes name their contigs chr1, chr2, ..., so every contig is
+# prefixed with its assembly name ("GRCh38_chr1", "GRCm39_chr1"; the 10x
+# Genomics convention). Gene and transcript IDs are already distinct
+# (ENSG/ENST vs ENSMUSG/ENSMUST), so the GTFs/transcriptomes are not renamed.
+# ---------------------------------------------------------------------------
+HM_HUMAN, HM_MOUSE = "GRCh38", "GRCm39"
+for a in (HM_HUMAN, HM_MOUSE):
+    if a not in SPECIES:
+        raise WorkflowError(f"human + mouse reference needs assembly '{a}' (configured: {', '.join(SPECIES)})")
+
+HM_NAME = f"{HM_HUMAN}_{HM_MOUSE}"
+HM_RELEASE = f"{SPECIES[HM_HUMAN]['release']}_{SPECIES[HM_MOUSE]['release']}"
+HM_DIR = f"{RESOURCES_DIR}/{HM_NAME}/GENCODE/{HM_RELEASE}"
+HM_GENOME_STEM = f"{HM_NAME}.primary_assembly.genome"
+
+# Kept: the combined FASTA/GTF are needed downstream (counting, IGV, chrom sizes...)
+HM_FA_GZ = f"{HM_DIR}/{HM_GENOME_STEM}.fa.gz"
+HM_GTF_GZ = f"{HM_DIR}/gencode.{HM_RELEASE}.basic.annotation.gtf.gz"
+# temp() plain copies, only for STAR (it can't read gzipped FASTA/GTF)
+HM_STAR_FA = register_decompress(HM_FA_GZ)
+HM_STAR_GTF = register_decompress(HM_GTF_GZ)
+
+HM_STAR_IDX = f"{HM_DIR}/STAR_idx"
+HM_SALMON_IDX = f"{HM_DIR}/salmon_idx"
+HM_BOWTIE2_PREFIX = f"{HM_DIR}/bt2_idx/{HM_GENOME_STEM}"
+HM_BWA_PREFIX = f"{HM_DIR}/bwa_idx/{HM_GENOME_STEM}"
+HM_SALMON_DECOYS = f"{HM_DIR}/decoys.txt"
+HM_SALMON_GENTROME = f"{HM_DIR}/gentrome.fa.gz"
+
 wildcard_constraints:
     assembly = "|".join(re.escape(a) for a in SPECIES),
     release = "|".join(re.escape(s["release"]) for s in SPECIES.values())
@@ -233,6 +264,16 @@ def dm6_targets():
     ]
 
 
+def human_mouse_targets():
+    return [
+        HM_STAR_IDX,
+        HM_SALMON_IDX,
+        multiext(HM_BOWTIE2_PREFIX, *BOWTIE2_EXTS),
+        multiext(HM_BWA_PREFIX, *BWA_EXTS),
+        HM_GTF_GZ,
+    ]
+
+
 rule all:
     input:
         # Primary-only indices (no spike-ins)
@@ -261,6 +302,8 @@ rule all:
         multiext(BOWTIE2_ECOLI_PREFIX, *BOWTIE2_EXTS),
         # Host + Drosophila (dm6_-prefixed) spike-in resources (TT-seq, PRO-seq)
         dm6_targets(),
+        # Combined human + mouse (GRCh38_/GRCm39_-prefixed contigs) indices
+        human_mouse_targets(),
         # Shared resources
         expand_species(EXCLUDERANGES_BED_T),
         EXTRA_TARGETS
@@ -271,6 +314,13 @@ rule dm6:
     #   snakemake --use-conda --cores <N> dm6 --config resources_dir=<writable dir>
     input:
         dm6_targets()
+
+
+rule human_mouse:
+    # Build only the combined human + mouse STAR/Salmon/bowtie2/bwa indices. A single
+    # index can be built by naming its rule instead, e.g. `star_human_mouse_index`.
+    input:
+        human_mouse_targets()
 
 
 rule download:
@@ -715,6 +765,142 @@ rule excluderanges_with_dm6:
         """
         {{ gzip -dc {input.host} | cut -f1-3; gzip -dc {input.fly} | cut -f1-3 | sed 's/^chr/{params.prefix}/'; }} | gzip > {output}
         """
+
+
+# ---------------------------------------------------------------------------
+# Combined human + mouse resources (see HM_* above). Contigs are prefixed
+# "GRCh38_" / "GRCm39_"; gene/transcript IDs are left as-is.
+# ---------------------------------------------------------------------------
+
+rule human_mouse_fasta:
+    # ">chr1 1" -> ">GRCh38_chr1"
+    input:
+        human = SPECIES[HM_HUMAN]["genome_fa_gz"],
+        mouse = SPECIES[HM_MOUSE]["genome_fa_gz"]
+    output:
+        HM_FA_GZ
+    params:
+        human_prefix = f"{HM_HUMAN}_",
+        mouse_prefix = f"{HM_MOUSE}_"
+    shell:
+        """
+        {{ gzip -dc {input.human} | sed -e '/^>/s/ .*//' -e 's/^>/>{params.human_prefix}/'; \
+           gzip -dc {input.mouse} | sed -e '/^>/s/ .*//' -e 's/^>/>{params.mouse_prefix}/'; }} | \
+        gzip > {output}
+        """
+
+
+rule human_mouse_gtf:
+    # Prefix the seqname column to match the combined FASTA; header lines dropped.
+    input:
+        human = SPECIES[HM_HUMAN]["annotation_gtf_gz"],
+        mouse = SPECIES[HM_MOUSE]["annotation_gtf_gz"]
+    output:
+        HM_GTF_GZ
+    params:
+        human_prefix = f"{HM_HUMAN}_",
+        mouse_prefix = f"{HM_MOUSE}_"
+    shell:
+        """
+        {{ gzip -dc {input.human} | awk -v p={params.human_prefix} 'BEGIN{{FS=OFS="\\t"}} /^#/{{next}} {{$1=p $1; print}}'; \
+           gzip -dc {input.mouse} | awk -v p={params.mouse_prefix} 'BEGIN{{FS=OFS="\\t"}} /^#/{{next}} {{$1=p $1; print}}'; }} | \
+        gzip > {output}
+        """
+
+
+rule star_human_mouse_index:
+    input:
+        fasta = HM_STAR_FA,
+        gtf = HM_STAR_GTF
+    output:
+        directory(HM_STAR_IDX)
+    params:
+        sjdbOverhang = SPECIES[HM_HUMAN]["star_sjdb_overhang"],
+        # STAR's 31 GB default is too small for the ~5.8 Gb combined genome
+        extra = "--limitGenomeGenerateRAM 100000000000"
+    threads:
+        config.get("threads", {}).get("star", 32)
+    resources:
+        index_jobs = 1
+    log:
+        f"{LOG_DIR}/star_human_mouse_index/{HM_NAME}_{HM_RELEASE}.log"
+    wrapper:
+        "v9.17.1/bio/star/index"
+
+
+rule human_mouse_salmon_decoys:
+    # Decoy names = the (already prefixed and trimmed) combined genome contigs.
+    input:
+        HM_FA_GZ
+    output:
+        temp(HM_SALMON_DECOYS)
+    shell:
+        """gzip -dc {input} | grep "^>" | sed -e 's/>//' > {output}"""
+
+
+rule human_mouse_salmon_gentrome:
+    # Transcripts of both species as targets, combined genome as decoy (must come last).
+    input:
+        human_tx = SPECIES[HM_HUMAN]["transcripts_fa_gz"],
+        mouse_tx = SPECIES[HM_MOUSE]["transcripts_fa_gz"],
+        genome = HM_FA_GZ
+    output:
+        temp(HM_SALMON_GENTROME)
+    shell:
+        "cat {input.human_tx} {input.mouse_tx} {input.genome} > {output}"
+
+
+rule salmon_human_mouse_index:
+    input:
+        sequences = HM_SALMON_GENTROME,
+        decoys = HM_SALMON_DECOYS
+    output:
+        directory(HM_SALMON_IDX)
+    params:
+        extra = "--gencode"
+    threads:
+        config.get("threads", {}).get("salmon", 32)
+    resources:
+        index_jobs = 1
+    log:
+        f"{LOG_DIR}/salmon_human_mouse_index/{HM_NAME}_{HM_RELEASE}.log"
+    # Overrides the wrapper's own env (salmon 2.x) - see envs/salmon.yaml.
+    conda:
+        "envs/salmon.yaml"
+    wrapper:
+        "v9.17.1/bio/salmon/index"
+
+
+rule bowtie2_human_mouse_index:
+    input:
+        ref = HM_FA_GZ
+    output:
+        multiext(HM_BOWTIE2_PREFIX, *BOWTIE2_EXTS)
+    params:
+        extra = ""
+    threads:
+        config.get("threads", {}).get("bowtie2", 32)
+    resources:
+        index_jobs = 1
+    log:
+        f"{LOG_DIR}/bowtie2_human_mouse_index/{HM_NAME}_{HM_RELEASE}.log"
+    wrapper:
+        "v9.17.1/bio/bowtie2/build"
+
+
+rule bwa_human_mouse_index:
+    input:
+        HM_FA_GZ
+    output:
+        multiext(HM_BWA_PREFIX, *BWA_EXTS)
+    params:
+        extra = "-a bwtsw"
+    resources:
+        index_jobs = 1
+    log:
+        f"{LOG_DIR}/bwa_human_mouse_index/{HM_NAME}_{HM_RELEASE}.log"
+    wrapper:
+        "v9.17.1/bio/bwa/index"
 
 
 # ---------------------------------------------------------------------------

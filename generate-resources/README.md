@@ -69,6 +69,27 @@ shared tree (only these paths are new; nothing existing is overwritten):
 or point `star.index_dir` and `annotation_gtf` in `ttseq-pe/config.yaml` (and `bowtie2.index` in
 `proseq-pe/config.yaml`) at your copy.
 
+### Combined human + mouse indices
+
+STAR, Salmon, bowtie2 and bwa indices of GRCh38 (v48) + GRCm39 (M38) together, for xenograft /
+species-mixing samples, under `<resources_dir>/GRCh38_GRCm39/GENCODE/v48_M38/`. Both GENCODE
+genomes name their contigs `chr1`, `chr2`, ..., so every contig is prefixed with its assembly
+(`GRCh38_chr1`, `GRCm39_chr1`) in the combined FASTA (`GRCh38_GRCm39.primary_assembly.genome.fa.gz`)
+and GTF (`gencode.v48_M38.basic.annotation.gtf.gz`). Gene and transcript IDs are already distinct
+(`ENSG`/`ENST` vs `ENSMUSG`/`ENSMUST`) and are left as-is. The Salmon index uses both
+transcriptomes as targets and the combined genome as decoys.
+
+Build all four with the `human_mouse` target, or a single index by naming its rule:
+
+```
+snakemake --use-conda --cores 32 human_mouse
+snakemake --use-conda --cores 32 star_human_mouse_index
+snakemake --use-conda --cores 32 salmon_human_mouse_index
+```
+
+Add `--config resources_dir=/path/to/my/references` if the default location is read-only for you.
+The STAR build is given up to 100 GB RAM (`--limitGenomeGenerateRAM`).
+
 ### Overview
 
 The same recipe is built for all three GENCODE genome builds configured (human GRCh38, mouse
