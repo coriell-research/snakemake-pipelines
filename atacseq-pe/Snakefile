@@ -150,9 +150,9 @@ rule bowtie2:
         echo "#         max: 1"
         echo "#         min: 0"
         echo "#         format: '{{:.3f}}'"
-        echo -e "Sample\tchrM_fraction"
+        echo -e "Sample\\tchrM_fraction"
         awk -v s={wildcards.sample} -v c="$chrm" -v k="$kept" \
-            'BEGIN {{ printf "%s\t%.4f\n", s, (c + k > 0 ? c / (c + k) : 0) }}'
+            'BEGIN {{ printf "%s\\t%.4f\\n", s, (c + k > 0 ? c / (c + k) : 0) }}'
         }} > {output.chrm}
         """
 
