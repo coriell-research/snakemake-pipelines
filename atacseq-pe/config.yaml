@@ -22,6 +22,19 @@ bedgraph2bigwig:
 deeptools:
   blacklist: "/mnt/data/references/GRCh38/GENCODE/v48/excluderanges.bed.gz"
   gtf: "/mnt/data/references/GRCh38/GENCODE/v48/gencode.v48.basic.annotation.gtf.gz"
+  bin_size: 10000         # multiBigwigSummary bin size for correlation / PCA
+  cor_method: "spearman"  # plotCorrelation method: spearman or pearson
 
 featurecounts:
   promoters: "/mnt/data/references/GRCh38/GENCODE/v48/gencode.v48.promoter_windows.gff3.gz"
+
+# PASS/WARN/FAIL cutoffs for the QC summary table.
+# Higher-is-better metrics: >= pass -> PASS, >= warn -> WARN, else FAIL.
+# Lower-is-better metrics (pass < warn): <= pass -> PASS, <= warn -> WARN, else FAIL.
+qc_thresholds:
+  tss_enrichment: {warn: 5, pass: 7}       # ENCODE (GRCh38, GENCODE TSS)
+  frip_peaks: {warn: 0.2, pass: 0.3}       # ENCODE
+  n_peaks: {warn: 50000, pass: 150000}
+  chrM_fraction: {pass: 0.2, warn: 0.4}    # lower is better
+  dup_rate: {pass: 0.3, warn: 0.5}         # lower is better
+  nfr_mono_ratio: {warn: 1, pass: 1.5}

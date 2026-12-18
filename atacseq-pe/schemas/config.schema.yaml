@@ -74,6 +74,12 @@ properties:
       gtf:
         type: string
         minLength: 1
+      bin_size:
+        type: integer
+        minimum: 1
+      cor_method:
+        type: string
+        enum: [spearman, pearson]
 
   featurecounts:
     type: object
@@ -83,3 +89,15 @@ properties:
       promoters:
         type: string
         minLength: 1
+
+  qc_thresholds:
+    type: object
+    additionalProperties:
+      type: object
+      additionalProperties: false
+      required: [warn, pass]
+      properties:
+        warn:
+          type: number
+        pass:
+          type: number

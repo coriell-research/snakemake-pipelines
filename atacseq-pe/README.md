@@ -34,3 +34,10 @@ changed via `work_dir` in config.yaml).
 3. `filter_bam`: keeps proper pairs, drops unmapped/secondary/QC-fail reads and MAPQ < `filter.min_mapq` (default 10); duplicates stay flagged in the BAM
 4. `Genrich` peak calling in ATAC-seq mode (`-r` removes PCR duplicates)
 5. `bedGraphToBigWig` to create raw signal files from Genrich bedGraph-ish output
+6. `deeptools` TSS enrichment matrices/profiles and fragment size distributions; `featureCounts` reads in promoter windows and in each sample's peaks
+7. Quality control (`results/quality_control/`): every QC rule writes a PDF and the TSV used to draw it
+   - R scripts in `scripts/` (run with the system `Rscript`; needs `data.table`, `tinyplot`, `ChIPseeker`, `txdbmaker`, `GenomicRanges`, `ComplexHeatmap`):
+     mitochondrial fraction, fragment sizes, nucleosome banding (NFR/mono/di fractions), TSS enrichment profiles and scores,
+     fraction of reads in promoters, FRiP in peaks, ChIPseeker peak annotation, peak counts/widths/overlaps (UpSet)
+   - deeptools: bigwig correlation heatmap and PCA (`multiBigwigSummary` bins), fingerprint plot and metrics on filtered BAMs
+   - `qc-summary.tsv` / `qc-summary.pdf`: all per-sample metrics with PASS/WARN/FAIL flags from `qc_thresholds` in config.yaml

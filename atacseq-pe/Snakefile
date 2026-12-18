@@ -1,5 +1,6 @@
 import pandas as pd
 import os
+import re
 from snakemake.exceptions import WorkflowError
 from snakemake.utils import validate
 
@@ -22,6 +23,9 @@ for _, row in LANES.iterrows():
             raise WorkflowError(f"{col} for sample '{row['sample_name']}' not found: {row[col]}")
 
 SAMPLES_LIST = LANES["sample_name"].drop_duplicates().tolist()
+
+wildcard_constraints:
+    sample = "|".join(map(re.escape, SAMPLES_LIST))
 LANE_R1 = LANES.groupby("sample_name")["read1"].apply(list).to_dict()
 LANE_R2 = LANES.groupby("sample_name")["read2"].apply(list).to_dict()
 
@@ -35,6 +39,28 @@ DEEPTOOLS_OUT = f"{WORK_DIR}/deeptools"
 FILTER_OUT = f"{WORK_DIR}/filtered"
 FEATURECOUNTS_OUT = f"{WORK_DIR}/featurecounts"
 MULTIQC_OUT = f"{WORK_DIR}/multiqc"
+FRIP_OUT = f"{WORK_DIR}/featurecounts_peaks"
+QC_OUT = f"{WORK_DIR}/quality_control"
+
+# TSS window shared by computeMatrix and the TSS enrichment QC
+TSS_UP = 3000
+TSS_DOWN = 3000
+TSS_BIN = 10  # computeMatrix default --binSize
+
+QC_TARGETS = [
+    f"{QC_OUT}/mito-fraction.pdf",
+    f"{QC_OUT}/fragment-sizes.pdf",
+    f"{QC_OUT}/tss-enrichment-scores.pdf",
+    f"{QC_OUT}/fraction-reads-in-promoters.pdf",
+    f"{QC_OUT}/peak-annotation-barplot.pdf",
+    f"{QC_OUT}/peak-overlaps-upset.pdf",
+    f"{QC_OUT}/nucleosome-banding.pdf",
+    f"{QC_OUT}/frip-peaks.pdf",
+    f"{QC_OUT}/bigwig-correlation.pdf",
+    f"{QC_OUT}/bigwig-pca.pdf",
+    f"{QC_OUT}/fingerprint.pdf",
+    f"{QC_OUT}/qc-summary.pdf",
+]
 
 
 def fastp_input(lane_paths, mate):
@@ -54,7 +80,8 @@ rule all:
         expand(f"{DEEPTOOLS_OUT}/{{sample}}.profile.pdf", sample=SAMPLES_LIST),
         expand(f"{DEEPTOOLS_OUT}/{{sample}}.fragSizes.pdf", sample=SAMPLES_LIST),
         expand(f"{DEEPTOOLS_OUT}/{{sample}}.fragSizes.txt", sample=SAMPLES_LIST),
-        expand(f"{FEATURECOUNTS_OUT}/{{sample}}.featurecounts.txt", sample=SAMPLES_LIST)
+        expand(f"{FEATURECOUNTS_OUT}/{{sample}}.featurecounts.txt", sample=SAMPLES_LIST),
+        QC_TARGETS
 
 
 rule merge_lanes:
@@ -250,8 +277,8 @@ rule compute_matrix:
     output:
         mat = f"{DEEPTOOLS_OUT}/{{sample}}.tss.mat.gz"
     params:
-        upstream = 3000,
-        downstream = 3000,
+        upstream = TSS_UP,
+        downstream = TSS_DOWN,
         blacklist = config["deeptools"]["blacklist"],
         gtf = config["deeptools"]["gtf"]
     threads:
@@ -371,4 +398,339 @@ rule multiqc:
     conda:
         "envs/multiqc.yaml"
     shell:
-        "multiqc {params.search_dir} -o {params.output_dir} -f &> {log}"
+        # peak featureCounts summaries share sample names with the promoter ones; keep them out
+        "multiqc {params.search_dir} -o {params.output_dir} -f --ignore '*/featurecounts_peaks/*' &> {log}"
+
+
+# ---------------------------------------------------------------------------
+# FRiP in peaks: count reads in each sample's own Genrich peaks
+# ---------------------------------------------------------------------------
+
+rule peaks_to_saf:
+    input:
+        peaks = f"{GENRICH_OUT}/{{sample}}.narrowPeak"
+    output:
+        saf = f"{FRIP_OUT}/{{sample}}.peaks.saf"
+    conda:
+        "envs/gawk.yaml"
+    shell:
+        """
+        awk 'BEGIN {{ OFS = "\\t"; print "GeneID", "Chr", "Start", "End", "Strand" }}
+             {{ print $1":"$2"-"$3, $1, $2 + 1, $3, "." }}' {input.peaks} > {output.saf}
+        """
+
+
+rule featurecounts_peaks:
+    input:
+        bam = f"{FILTER_OUT}/{{sample}}.filtered.bam",
+        saf = f"{FRIP_OUT}/{{sample}}.peaks.saf"
+    output:
+        counts = f"{FRIP_OUT}/{{sample}}.peaks.featurecounts.txt",
+        summary = f"{FRIP_OUT}/{{sample}}.peaks.featurecounts.txt.summary"
+    log:
+        f"{FRIP_OUT}/{{sample}}.peaks.featurecounts.log"
+    params:
+        min_len = 0,
+        max_len = config["bowtie2"]["max_insert"]
+    threads:
+        8
+    conda:
+        "envs/subread.yaml"
+    # Same counting flags as the promoter featurecounts rule so both FRiPs are comparable.
+    # Genrich peaks within a sample do not overlap, so -O/--fraction are not needed.
+    shell:
+        """
+        featureCounts \
+            -a {input.saf} \
+            -o {output.counts} \
+            -F 'SAF' \
+            -p \
+            -d {params.min_len} \
+            -D {params.max_len} \
+            --read2pos 5 \
+            --ignoreDup \
+            -T {threads} \
+            {input.bam} &> {log}
+        """
+
+
+# ---------------------------------------------------------------------------
+# deeptools QC across samples
+# ---------------------------------------------------------------------------
+
+# The bigwigs are raw Genrich pileups (deduplicated by -r, not depth-normalized).
+# That is acceptable here: Spearman correlation is rank-based and the PCA is on log2 signal.
+rule bigwig_summary:
+    input:
+        bws = expand(f"{BIGWIG_OUT}/{{sample}}.bw", sample=SAMPLES_LIST)
+    output:
+        npz = f"{DEEPTOOLS_OUT}/bigwig_summary.npz",
+        tsv = f"{QC_OUT}/bigwig-summary-counts.tsv"
+    log:
+        f"{QC_OUT}/logs/bigwig_summary.log"
+    params:
+        labels = " ".join(SAMPLES_LIST),
+        bin_size = config["deeptools"].get("bin_size", 10000),
+        blacklist = config["deeptools"]["blacklist"]
+    threads:
+        8
+    conda:
+        "envs/deeptools.yaml"
+    shell:
+        """
+        multiBigwigSummary bins \
+            --bwfiles {input.bws} \
+            --labels {params.labels} \
+            --binSize {params.bin_size} \
+            --blackListFileName {params.blacklist} \
+            --chromosomesToSkip chrM \
+            --numberOfProcessors {threads} \
+            --outFileName {output.npz} \
+            --outRawCounts {output.tsv} &> {log}
+        """
+
+
+rule qc_correlation:
+    input:
+        npz = f"{DEEPTOOLS_OUT}/bigwig_summary.npz"
+    output:
+        pdf = f"{QC_OUT}/bigwig-correlation.pdf",
+        tsv = f"{QC_OUT}/bigwig-correlation.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_correlation.log"
+    params:
+        method = config["deeptools"].get("cor_method", "spearman")
+    conda:
+        "envs/deeptools.yaml"
+    shell:
+        """
+        plotCorrelation \
+            --corData {input.npz} \
+            --corMethod {params.method} \
+            --whatToPlot heatmap \
+            --skipZeros \
+            --removeOutliers \
+            --plotNumbers \
+            --plotTitle '{params.method} correlation of binned signal' \
+            --plotFileFormat pdf \
+            --plotFile {output.pdf} \
+            --outFileCorMatrix {output.tsv} &> {log}
+        """
+
+
+rule qc_pca:
+    input:
+        npz = f"{DEEPTOOLS_OUT}/bigwig_summary.npz"
+    output:
+        pdf = f"{QC_OUT}/bigwig-pca.pdf",
+        tsv = f"{QC_OUT}/bigwig-pca.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_pca.log"
+    conda:
+        "envs/deeptools.yaml"
+    shell:
+        """
+        plotPCA \
+            --corData {input.npz} \
+            --transpose \
+            --log2 \
+            --plotTitle 'PCA of binned signal' \
+            --plotFileFormat pdf \
+            --plotFile {output.pdf} \
+            --outFileNameData {output.tsv} &> {log}
+        """
+
+
+# Filtered BAMs keep duplicates flagged (not removed), so --ignoreDuplicates is required.
+# No input control for ATAC, so no --JSDsample; synthetic JSD, AUC and elbow are still reported.
+rule qc_fingerprint:
+    input:
+        bams = expand(f"{FILTER_OUT}/{{sample}}.filtered.bam", sample=SAMPLES_LIST),
+        idx = expand(f"{FILTER_OUT}/{{sample}}.filtered.bam.csi", sample=SAMPLES_LIST)
+    output:
+        pdf = f"{QC_OUT}/fingerprint.pdf",
+        counts = f"{QC_OUT}/fingerprint-counts.tsv",
+        metrics = f"{QC_OUT}/fingerprint-metrics.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_fingerprint.log"
+    params:
+        labels = " ".join(SAMPLES_LIST),
+        min_mapq = config["filter"]["min_mapq"],
+        blacklist = config["deeptools"]["blacklist"]
+    threads:
+        8
+    conda:
+        "envs/deeptools.yaml"
+    shell:
+        """
+        plotFingerprint \
+            --bamfiles {input.bams} \
+            --labels {params.labels} \
+            --extendReads \
+            --ignoreDuplicates \
+            --minMappingQuality {params.min_mapq} \
+            --blackListFileName {params.blacklist} \
+            --skipZeros \
+            --numberOfProcessors {threads} \
+            --plotTitle 'Fingerprint' \
+            --plotFileFormat pdf \
+            --plotFile {output.pdf} \
+            --outRawCounts {output.counts} \
+            --outQualityMetrics {output.metrics} &> {log}
+        """
+
+
+# ---------------------------------------------------------------------------
+# R QC scripts (system R, snakemake `script:` directive). Each writes a PDF + TSV.
+# ---------------------------------------------------------------------------
+
+rule qc_mito_fraction:
+    input:
+        tsvs = expand(f"{BOWTIE2_OUT}/{{sample}}.chrM_mqc.tsv", sample=SAMPLES_LIST)
+    output:
+        pdf = f"{QC_OUT}/mito-fraction.pdf",
+        tsv = f"{QC_OUT}/mito-fraction.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_mito_fraction.log"
+    script:
+        "scripts/mito_fraction.R"
+
+
+rule qc_fragment_sizes:
+    input:
+        txts = expand(f"{DEEPTOOLS_OUT}/{{sample}}.fragSizes.txt", sample=SAMPLES_LIST)
+    output:
+        pdf = f"{QC_OUT}/fragment-sizes.pdf",
+        tsv = f"{QC_OUT}/fragment-sizes.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_fragment_sizes.log"
+    script:
+        "scripts/fragment_sizes.R"
+
+
+rule qc_nucleosome_banding:
+    input:
+        txts = expand(f"{DEEPTOOLS_OUT}/{{sample}}.fragSizes.txt", sample=SAMPLES_LIST)
+    output:
+        pdf = f"{QC_OUT}/nucleosome-banding.pdf",
+        tsv = f"{QC_OUT}/nucleosome-banding.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_nucleosome_banding.log"
+    params:
+        # ENCODE ATAC-seq fragment-length bands (inclusive, bp)
+        nfr = [0, 100],
+        mono = [180, 247],
+        di = [315, 473]
+    script:
+        "scripts/nucleosome_banding.R"
+
+
+rule qc_tss_enrichment:
+    input:
+        mats = expand(f"{DEEPTOOLS_OUT}/{{sample}}.tss.mat.gz", sample=SAMPLES_LIST)
+    output:
+        profiles_pdf = f"{QC_OUT}/tss-enrichment-profiles.pdf",
+        profiles_tsv = f"{QC_OUT}/tss-enrichment-profiles.tsv",
+        scores_pdf = f"{QC_OUT}/tss-enrichment-scores.pdf",
+        scores_tsv = f"{QC_OUT}/tss-enrichment-scores.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_tss_enrichment.log"
+    params:
+        upstream = TSS_UP,
+        downstream = TSS_DOWN,
+        bin_size = TSS_BIN,
+        bg_bins = 10
+    script:
+        "scripts/tss_enrichment.R"
+
+
+rule qc_promoter_fraction:
+    input:
+        summaries = expand(f"{FEATURECOUNTS_OUT}/{{sample}}.featurecounts.txt.summary", sample=SAMPLES_LIST)
+    output:
+        pdf = f"{QC_OUT}/fraction-reads-in-promoters.pdf",
+        tsv = f"{QC_OUT}/fraction-reads-in-promoters.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_promoter_fraction.log"
+    script:
+        "scripts/promoter_fraction.R"
+
+
+rule qc_peak_frip:
+    input:
+        summaries = expand(f"{FRIP_OUT}/{{sample}}.peaks.featurecounts.txt.summary", sample=SAMPLES_LIST)
+    output:
+        pdf = f"{QC_OUT}/frip-peaks.pdf",
+        tsv = f"{QC_OUT}/frip-peaks.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_peak_frip.log"
+    params:
+        thresholds = config.get("qc_thresholds", {}).get("frip_peaks", {"warn": 0.2, "pass": 0.3})
+    script:
+        "scripts/peak_frip.R"
+
+
+rule qc_build_txdb:
+    input:
+        gtf = config["deeptools"]["gtf"]
+    output:
+        txdb = f"{QC_OUT}/gencode.txdb.sqlite"
+    log:
+        f"{QC_OUT}/logs/qc_build_txdb.log"
+    script:
+        "scripts/build_txdb.R"
+
+
+rule qc_peak_annotation:
+    input:
+        peaks = expand(f"{GENRICH_OUT}/{{sample}}.narrowPeak", sample=SAMPLES_LIST),
+        txdb = f"{QC_OUT}/gencode.txdb.sqlite"
+    output:
+        pdf = f"{QC_OUT}/peak-annotation-barplot.pdf",
+        tsv = f"{QC_OUT}/peak-annotation-barplot.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_peak_annotation.log"
+    params:
+        tss_region = [-TSS_UP, TSS_DOWN]
+    script:
+        "scripts/peak_annotation.R"
+
+
+rule qc_peak_stats:
+    input:
+        peaks = expand(f"{GENRICH_OUT}/{{sample}}.narrowPeak", sample=SAMPLES_LIST)
+    output:
+        counts_pdf = f"{QC_OUT}/peak-counts.pdf",
+        counts_tsv = f"{QC_OUT}/peak-counts.tsv",
+        widths_pdf = f"{QC_OUT}/peak-widths.pdf",
+        widths_tsv = f"{QC_OUT}/peak-widths.tsv.gz",
+        upset_pdf = f"{QC_OUT}/peak-overlaps-upset.pdf",
+        upset_tsv = f"{QC_OUT}/peak-overlaps-upset.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_peak_stats.log"
+    params:
+        max_combinations = 20
+    script:
+        "scripts/peak_stats.R"
+
+
+rule qc_summary:
+    input:
+        mito = f"{QC_OUT}/mito-fraction.tsv",
+        tss = f"{QC_OUT}/tss-enrichment-scores.tsv",
+        promoter = f"{QC_OUT}/fraction-reads-in-promoters.tsv",
+        frip = f"{QC_OUT}/frip-peaks.tsv",
+        peaks = f"{QC_OUT}/peak-counts.tsv",
+        banding = f"{QC_OUT}/nucleosome-banding.tsv",
+        fingerprint = f"{QC_OUT}/fingerprint-metrics.tsv",
+        markdup = expand(f"{BOWTIE2_OUT}/{{sample}}.stats.txt", sample=SAMPLES_LIST)
+    output:
+        pdf = f"{QC_OUT}/qc-summary.pdf",
+        tsv = f"{QC_OUT}/qc-summary.tsv"
+    log:
+        f"{QC_OUT}/logs/qc_summary.log"
+    params:
+        samples = SAMPLES_LIST,
+        thresholds = config.get("qc_thresholds", {})
+    script:
+        "scripts/qc_summary.R"
